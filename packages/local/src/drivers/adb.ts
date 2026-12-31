@@ -712,6 +712,17 @@ export class AdbDriver implements DeviceDriver {
     }
   }
 
+  private async dumpXmlToFile(dumpPath: string, compressed: boolean, signal?: AbortSignal): Promise<string> {
+    const args = compressed ? ["uiautomator", "dump", "--compressed", dumpPath] : ["uiautomator", "dump", dumpPath];
+    const dumped = await this.shellStep(args, signal, CAPTURE_TIMEOUT_MS);
+    if (!dumped.ok) throw new Error(`uiautomator dump${compressed ? " --compressed" : ""}: ${dumped.error}`);
+    const xml = (await this.adb(["exec-out", "cat", dumpPath], signal)).stdout.toString("utf8");
+    if (!xml.includes("<hierarchy")) {
+      throw new Error(`uiautomator dump${compressed ? " --compressed" : ""} returned no tree: ${xml.trim().slice(0, 120) || "empty"}`);
+    }
+    return xml;
+  }
+
   private async dumpXml(signal?: AbortSignal): Promise<string> {
     const first = await this.adb(["exec-out", "uiautomator", "dump", "--windows", "/dev/tty"], signal, CAPTURE_TIMEOUT_MS);
     const direct = first.stdout.toString("utf8");
@@ -721,15 +732,19 @@ export class AdbDriver implements DeviceDriver {
     const notIdle = `${direct}\n${first.stderr}`.includes(NOT_IDLE);
     const dumpPath = `${pinnedFileConfinement.runtimeRoot}lusor-ui-${randomUUID()}.xml`;
     try {
-      const dumped = await this.shellStep(["uiautomator", "dump", dumpPath], signal, CAPTURE_TIMEOUT_MS);
-      if (!dumped.ok) throw new Error(`uiautomator dump: ${dumped.error}`);
-      const xml = (await this.adb(["exec-out", "cat", dumpPath], signal)).stdout.toString("utf8");
-      if (notIdle && !xml.includes("<hierarchy")) throw new Error("no tree");
-      return xml;
-    } catch (err) {
-      // The second dump often runs out of time here, and its own error would hide why the first one failed.
-      if (notIdle) throw new Error(`the screen did not go idle, so its UI tree could not be read; it may be animating (uiautomator: ${NOT_IDLE})`);
-      throw err;
+      try {
+        return await this.dumpXmlToFile(dumpPath, false, signal);
+      } catch (uncompressedErr) {
+        try {
+          return await this.dumpXmlToFile(dumpPath, true, signal);
+        } catch (compressedErr) {
+          const detail = `${errorText(uncompressedErr)}; ${errorText(compressedErr)}`;
+          if (notIdle) {
+            throw new Error(`the screen did not go idle, so its UI tree could not be read; it may be animating (uiautomator: ${NOT_IDLE}; fallback: ${detail})`);
+          }
+          throw new Error(detail);
+        }
+      }
     } finally {
       await this.shellStep(["rm", "-f", dumpPath]).catch(() => undefined);
     }
